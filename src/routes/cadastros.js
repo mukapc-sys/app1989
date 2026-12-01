@@ -659,7 +659,8 @@ router.post('/servicos', autenticar, ADMIN, async (req, res) => {
     if (error) throw error
     return res.status(201).json(data)
   } catch (err) {
-    return res.status(500).json({ erro: 'Erro ao criar serviço' })
+    console.error('[servicos POST]', err.message)
+    return res.status(500).json({ erro: 'Erro ao criar serviço: ' + err.message })
   }
 })
 router.put('/servicos/:id', autenticar, ADMIN, async (req, res) => {
@@ -668,10 +669,22 @@ router.put('/servicos/:id', autenticar, ADMIN, async (req, res) => {
     if (error) throw error
     return res.json(data)
   } catch (err) {
-    return res.status(500).json({ erro: 'Erro ao atualizar serviço' })
+    console.error('[servicos PUT]', err.message)
+    return res.status(500).json({ erro: 'Erro ao atualizar serviço: ' + err.message })
   }
 })
 // ============ PRODUTOS ============
+// GET /categorias-produto — lista para o cadastro de produto
+router.get('/categorias-produto', autenticar, async (req, res) => {
+  try {
+    const { data, error } = await supabaseAdmin.from('categorias_produto').select('id, nome').order('nome')
+    if (error) throw error
+    return res.json(data || [])
+  } catch (err) {
+    console.error('[categorias-produto]', err.message)
+    return res.status(500).json({ erro: 'Erro ao buscar categorias' })
+  }
+})
 router.get('/produtos', autenticar, async (req, res) => {
   try {
     const { categoria_id } = req.query
