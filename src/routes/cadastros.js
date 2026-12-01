@@ -995,6 +995,25 @@ router.post('/planos', autenticar, exigirPerfil('proprietario'), async (req, res
     return res.status(500).json({ erro: 'Erro ao criar plano' })
   }
 })
+// PUT /planos/:id — edita nome, valor, visitas e fichas do plano (só Proprietário).
+// O novo valor vale para vendas novas e para as próximas renovações.
+router.put('/planos/:id', autenticar, exigirPerfil('proprietario'), async (req, res) => {
+  try {
+    const b = req.body || {}, upd = {}
+    if (typeof b.nome === 'string' && b.nome.trim()) upd.nome = b.nome.trim()
+    if (b.valor_mensal != null) { const v = parseFloat(b.valor_mensal); if (isNaN(v) || v < 0) return res.status(400).json({ erro: 'Valor inválido' }); upd.valor_mensal = v }
+    if (b.visitas_semana != null) { const v = parseInt(b.visitas_semana, 10); if (v > 0) upd.visitas_semana = v }
+    if (b.fichas_bar_mes != null) { const v = parseInt(b.fichas_bar_mes, 10); if (v >= 0) upd.fichas_bar_mes = v }
+    if (b.ativo === false) upd.ativo = false
+    if (!Object.keys(upd).length) return res.status(400).json({ erro: 'Nada para alterar' })
+    const { data, error } = await supabaseAdmin.from('planos').update(upd).eq('id', req.params.id).select().single()
+    if (error) throw error
+    return res.json(data)
+  } catch (err) {
+    console.error('[planos PUT]', err.message)
+    return res.status(500).json({ erro: 'Erro ao atualizar plano: ' + err.message })
+  }
+})
 router.get('/assinaturas', autenticar, exigirPerfil('proprietario','gerente','caixa'), async (req, res) => {
   try {
     limpezaVencidosThrottled()   // auto-limpa vencidos +45d (throttle 1x/h)
