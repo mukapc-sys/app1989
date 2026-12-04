@@ -358,6 +358,8 @@ router.post('/comandas/:id/reabrir', autenticar, async (req, res) => {
     const { error } = await supabaseAdmin.from('comandas')
       .update({ status: 'aberta', status_pagamento: 'aberta' }).eq('id', id)
     if (error) throw error
+    // Desfaz o plano que ela tinha renovado; ao finalizar de novo, renova outra vez.
+    await require('./comandas').desfazerPlanoDaComanda(id, { restaurarPendente: true })
 
     // SYNC comanda↔agendamento: se a comanda é de um agendamento CONCLUÍDO, volta ele
     // para reaberto também (senão a agenda continua mostrando "concluído" com a comanda aberta).
@@ -990,9 +992,10 @@ router.post('/agendamentos/:id/reabrir-autorizado', autenticar, async (req, res)
     // Sem isso, ao re-finalizar o fluxo cria/finaliza OUTRA comanda e o valor DOBRA no caixa.
     // Deixando a comanda 'aberta', o abrir-comanda/finalizar REUSA a mesma (não duplica).
     try {
-      await supabaseAdmin.from('comandas')
+      const { data: reab } = await supabaseAdmin.from('comandas')
         .update({ status: 'aberta', status_pagamento: 'aberta' })
-        .eq('agendamento_id', req.params.id).eq('status', 'finalizada')
+        .eq('agendamento_id', req.params.id).eq('status', 'finalizada').select('id')
+      for (const c of (reab || [])) await require('./comandas').desfazerPlanoDaComanda(c.id, { restaurarPendente: true })
     } catch (eSync) { console.error('[reabrir-autorizado sync comanda]', eSync.message) }
     return res.json({ ok: true, autorizado_por: autorizador.nome })
   } catch (err) {
@@ -1122,9 +1125,14 @@ router.post('/agendamentos/:id/finalizar', autenticar, async (req, res) => {
     let comanda_id = null
     try {
       const { data: jaTemComanda } = await supabaseAdmin.from('comandas')
-        .select('id, status').eq('agendamento_id', ag.id).order('aberta_em', { ascending: false }).limit(1)
+        .select('id, status, colaborador_id, plano_pendente').eq('agendamento_id', ag.id).order('aberta_em', { ascending: false }).limit(1)
       if (jaTemComanda && jaTemComanda.length) {
         comanda_id = jaTemComanda[0].id
+        // barbeiro da comanda = barbeiro da agenda (atendimento arrastado para outro barbeiro)
+        if (ag.colaborador_id && jaTemComanda[0].colaborador_id !== ag.colaborador_id) {
+          try { await require('./comandas').trocarBarbeiroDaComanda(jaTemComanda[0], jaTemComanda[0].colaborador_id, ag.colaborador_id) }
+          catch (eB) { console.error('[finalizar] barbeiro:', eB.message) }
+        }
         // Comanda já existe (aberta, OU reaberta/corrigida, OU finalizada antes):
         // SEMPRE regrava com os itens atuais do banco. Antes só regravava se estivesse
         // 'aberta' — se o reabrir não tivesse voltado a comanda, a correção era ignorada
@@ -1174,7 +1182,14 @@ router.post('/agendamentos/:id/finalizar', autenticar, async (req, res) => {
       }
     } catch (eItens) { console.error('[finalizar itens]', eItens.message) }
 
-    return res.json({ ok: true, agendamento_id: ag.id, comanda_id, total })
+    // Plano marcado na comanda: renova/ativa aqui também (antes só pelo outro finalizar)
+    let plano_renovado = false
+    if (comanda_id) {
+      try { plano_renovado = await require('./comandas').aplicarPlanoPendente(comanda_id, normalizarForma(forma_pgto)) }
+      catch (ePl) { console.error('[agendamentos/finalizar] plano:', ePl.message) }
+    }
+
+    return res.json({ ok: true, agendamento_id: ag.id, comanda_id, total, plano_renovado })
   } catch (err) {
     console.error('[agendamentos/finalizar]', err.message)
     return res.status(500).json({ erro: err.message || 'Erro ao finalizar' })
@@ -1591,7 +1606,7 @@ router.put('/agendamentos/mover', autenticar, exigirPerfil('proprietario', 'gere
     const { agendamento_id, novo_horario, novo_colaborador_id, nova_unidade_id } = req.body
     const updates = {}
     const { data: atual } = await supabaseAdmin.from('agendamentos')
-      .select('data_hora_ini,data_hora_fim,status').eq('id', agendamento_id).single()
+      .select('data_hora_ini,data_hora_fim,status,colaborador_id').eq('id', agendamento_id).single()
     // #11: atendimento FINALIZADO fica travado na grade (reabrir antes de mover)
     if (atual && atual.status === 'concluido') {
       return res.status(409).json({ erro: 'Atendimento finalizado não pode ser movido. Reabra a comanda se precisar.' })
@@ -1608,6 +1623,14 @@ router.put('/agendamentos/mover', autenticar, exigirPerfil('proprietario', 'gere
     if (nova_unidade_id)     updates.unidade_id = nova_unidade_id
     const { data, error } = await supabaseAdmin.from('agendamentos').update(updates).eq('id', agendamento_id).select().single()
     if (error) throw error
+    // Trocou de barbeiro: a comanda já aberta deste atendimento vai junto (comissão certa).
+    if (novo_colaborador_id && atual && atual.colaborador_id !== novo_colaborador_id) {
+      try {
+        const { data: abertas } = await supabaseAdmin.from('comandas')
+          .select('id, colaborador_id, plano_pendente').eq('agendamento_id', agendamento_id).neq('status', 'finalizada')
+        for (const c of (abertas || [])) await require('./comandas').trocarBarbeiroDaComanda(c, c.colaborador_id, novo_colaborador_id)
+      } catch (eC) { console.error('[mover] comanda junto:', eC.message) }
+    }
     return res.json(data)
   } catch (err) { return res.status(500).json({ erro: 'Erro ao mover agendamento' }) }
 })

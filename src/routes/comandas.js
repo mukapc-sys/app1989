@@ -302,6 +302,8 @@ router.post('/:id/estornar', autenticar, exigirPerfil('proprietario','gerente','
 
     // Devolve ao estoque o que esta comanda tinha baixado (venda desfeita).
     await sincronizarBaixaComanda(req.params.id, { zerar: true })
+    // Desfaz o plano que esta comanda renovou/ativou (volta a data e tira as fichas).
+    await desfazerPlanoDaComanda(req.params.id)
 
     const { error: e2 } = await supabaseAdmin.from('comandas').delete().eq('id', req.params.id)
     if (e2) throw e2
@@ -575,10 +577,12 @@ async function ativarOuRenovarPlano({ cliente_id, plano_id, vendedor_id, forma_p
       .select('id').eq('assinatura_id', assinatura_id).gte('gerada_em', limite20).limit(1)
     jaRenovouNoCiclo = !!(loteRecente && loteRecente.length)
   }
-  let assinatura, criouNova = false
+  let assinatura, criouNova = false, antes = null, lote_id = null
   if (assinatura_id) {
     const { data: atual } = await supabaseAdmin.from('assinaturas').select('*').eq('id', assinatura_id).single()
     if (!atual) throw new Error('Assinatura não encontrada.')
+    antes = { status: atual.status, data_renovacao: atual.data_renovacao, plano_id: atual.plano_id,
+              vendedor_id: atual.vendedor_id, forma_pgto: atual.forma_pgto }
     const baseRenov = atual.data_renovacao ? String(atual.data_renovacao).slice(0, 10) : hoje
     // já renovado no ciclo: mantém a data atual; senão avança pro próximo dia-fixo.
     // pagou com o vencimento já no passado: SEMPRE avança (senão o plano seguia 'vencido' mesmo pago)
@@ -608,15 +612,118 @@ async function ativarOuRenovarPlano({ cliente_id, plano_id, vendedor_id, forma_p
       const qtdFichas = parseInt(plano.fichas_bar_mes) || 0
       if (qtdFichas > 0) {
         const agora = new Date(); const expira = new Date(agora.getTime() + 90 * 24 * 3600 * 1000)
-        await supabaseAdmin.from('fichas_plano').insert({
+        const { data: lote } = await supabaseAdmin.from('fichas_plano').insert({
           cliente_id, assinatura_id: assinatura.id, plano_id, quantidade: qtdFichas, usadas: 0,
           gerada_em: agora.toISOString(), expira_em: expira.toISOString(),
           origem: assinatura_id ? 'renovacao' : 'nova_assinatura'
-        })
+        }).select('id').single()
+        lote_id = (lote && lote.id) || null
       }
     } catch (e) { console.error('[fichas-plano] gerar (finalizar):', e.message) }
   }
-  return { assinatura, criouNova, jaRenovouNoCiclo }
+  return { assinatura, criouNova, jaRenovouNoCiclo, antes, lote_id }
+}
+
+// DESFAZ o plano que uma comanda renovou/ativou (usado ao REABRIR ou ESTORNAR).
+// Antes, reabrir/estornar só mexia na comanda: a assinatura seguia renovada
+// (ou criada), as fichas do ciclo ficavam e, ao refazer, o plano não era cobrado.
+//   restaurarPendente=true (reabrir): devolve o plano para a comanda, e ao
+//   finalizar de novo ele é renovado outra vez (com o barbeiro certo).
+async function desfazerPlanoDaComanda(comanda_id, { restaurarPendente = false } = {}) {
+  try {
+    const { data: c, error } = await supabaseAdmin.from('comandas')
+      .select('id, colaborador_id, plano_aplicado').eq('id', comanda_id).single()
+    if (error || !c || !c.plano_aplicado) return { desfeito: false }
+    const pa = c.plano_aplicado
+    if (pa.lote_id) {
+      // tira as fichas do ciclo (só as que ainda não foram usadas)
+      const { data: lote } = await supabaseAdmin.from('fichas_plano').select('id, usadas').eq('id', pa.lote_id).single()
+      if (lote) {
+        if (!(parseInt(lote.usadas) > 0)) await supabaseAdmin.from('fichas_plano').delete().eq('id', lote.id)
+        else await supabaseAdmin.from('fichas_plano').update({ quantidade: parseInt(lote.usadas) }).eq('id', lote.id)
+      }
+    }
+    if (pa.assinatura_id) {
+      if (pa.criou_nova) {
+        await supabaseAdmin.from('assinaturas').update({ status: 'cancelada', atualizado_em: new Date().toISOString() }).eq('id', pa.assinatura_id)
+      } else if (pa.antes) {
+        await supabaseAdmin.from('assinaturas').update({ ...pa.antes, atualizado_em: new Date().toISOString() }).eq('id', pa.assinatura_id)
+      }
+    }
+    const upd = { plano_aplicado: null }
+    if (restaurarPendente && pa.pp && pa.pp.plano_id) {
+      upd.plano_pendente = { ...pa.pp, assinatura_id: pa.criou_nova ? null : (pa.pp.assinatura_id || pa.assinatura_id || null) }
+    }
+    await supabaseAdmin.from('comandas').update(upd).eq('id', comanda_id)
+    return { desfeito: true }
+  } catch (e) {
+    console.error('[desfazer plano]', comanda_id, e.message)
+    return { desfeito: false, erro: e.message }
+  }
+}
+
+// Comanda de agendamento: o barbeiro da comanda segue o da AGENDA.
+// (Arrastar o atendimento para outro barbeiro não mudava a comanda já aberta e a
+//  comissão ia para o barbeiro antigo.) Troca também os itens e o vendedor do plano
+//  que estavam no barbeiro antigo.
+async function alinharBarbeiroComAgenda(comanda_id) {
+  try {
+    const { data: c } = await supabaseAdmin.from('comandas')
+      .select('id, agendamento_id, colaborador_id, plano_pendente').eq('id', comanda_id).single()
+    if (!c || !c.agendamento_id) return
+    const { data: ag } = await supabaseAdmin.from('agendamentos').select('colaborador_id').eq('id', c.agendamento_id).single()
+    if (!ag || !ag.colaborador_id || ag.colaborador_id === c.colaborador_id) return
+    await trocarBarbeiroDaComanda(c, c.colaborador_id, ag.colaborador_id)
+  } catch (e) { console.error('[alinhar barbeiro]', comanda_id, e.message) }
+}
+async function trocarBarbeiroDaComanda(c, antigo, novo) {
+  const upd = { colaborador_id: novo }
+  if (c.plano_pendente && c.plano_pendente.vendedor_id && c.plano_pendente.vendedor_id === antigo) {
+    upd.plano_pendente = { ...c.plano_pendente, vendedor_id: novo }
+  }
+  await supabaseAdmin.from('comandas').update(upd).eq('id', c.id)
+  if (antigo) await supabaseAdmin.from('itens_comanda').update({ colaborador_id: novo }).eq('comanda_id', c.id).eq('colaborador_id', antigo)
+}
+
+// RENOVA/ATIVA o plano marcado na comanda (plano_pendente) — usado por TODAS as
+// rotas que finalizam comanda. Antes só o PUT /comandas/:id/finalizar fazia isso;
+// pelo finalizar do AGENDAMENTO o plano era cobrado mas NÃO renovava (caso Márcio).
+async function aplicarPlanoPendente(comanda_id, forma) {
+  let plano_renovado = false
+    try {
+      const { data: cmd } = await supabaseAdmin.from('comandas')
+        .select('cliente_id, plano_pendente').eq('id', comanda_id).single()
+      const pp = cmd && cmd.plano_pendente
+      const { data: itPlano } = await supabaseAdmin.from('itens_comanda')
+        .select('valor_unit').eq('comanda_id', comanda_id).eq('tipo', 'plano')
+      const temItemPlano = (itPlano || []).some(i => (parseFloat(i.valor_unit) || 0) > 0)
+      if (temItemPlano && pp && pp.plano_id && cmd.cliente_id) {
+        const r = await ativarOuRenovarPlano({
+          cliente_id: cmd.cliente_id,
+          plano_id: pp.plano_id,
+          vendedor_id: pp.vendedor_id,
+          forma_pgto: forma,
+          assinatura_id: pp.assinatura_id || null
+        })
+        plano_renovado = true
+        // guarda o que foi feito, para poder DESFAZER se a comanda for reaberta/estornada
+        const { error: ePa } = await supabaseAdmin.from('comandas').update({ plano_aplicado: {
+          assinatura_id: r.assinatura && r.assinatura.id, criou_nova: !!r.criouNova,
+          antes: r.antes, lote_id: r.lote_id, pp
+        } }).eq('id', comanda_id)
+        if (ePa) console.error('[finalizar] plano_aplicado (rodou o SQL da coluna?):', ePa.message)
+      }
+      // limpa o plano_pendente sempre (consumido ou descartado por não ter item de plano)
+      if (pp) {
+        await supabaseAdmin.from('comandas').update({ plano_pendente: null }).eq('id', comanda_id)
+      }
+    } catch (ePlano) {
+      console.error('[finalizar] renovar plano:', ePlano.message)
+      // não derruba a finalização: a comanda já está fechada. plano_renovado fica false
+      // e o widget cai no fallback (/assinaturas/cobrar).
+    }
+
+  return plano_renovado
 }
 
 // PUT /comandas/:id/finalizar
@@ -628,6 +735,7 @@ router.put('/:id/finalizar', autenticar, async (req, res) => {
     if (!(await caixaAbertoNaUnidade(await unidadeDaComanda(id)))) return res.status(409).json(ERRO_CAIXA_FECHADO)
 
     if (!forma_pgto) return res.status(400).json({ erro: 'forma_pgto é obrigatório' })
+    await alinharBarbeiroComAgenda(id)
     // Camada 2: quem não pode dar desconto não pode enviar desconto > 0
     if ((parseFloat(desconto) || 0) > 0 && !(await podeFuncao(req.usuario.perfil, 'desconto', req.usuario.perfil_base))) {
       return res.status(403).json({ erro: 'Seu perfil não pode dar desconto.' })
@@ -668,33 +776,7 @@ router.put('/:id/finalizar', autenticar, async (req, res) => {
     // Trava de segurança: só renova se a comanda REALMENTE cobra mensalidade agora,
     // ou seja, se existe item tipo='plano' com valor > 0. Sem isso, o plano_pendente
     // é ignorado (ex.: cliente veio só fazer a barba) e é limpo pra não ficar sujeira.
-    let plano_renovado = false
-    try {
-      const { data: cmd } = await supabaseAdmin.from('comandas')
-        .select('cliente_id, plano_pendente').eq('id', id).single()
-      const pp = cmd && cmd.plano_pendente
-      const { data: itPlano } = await supabaseAdmin.from('itens_comanda')
-        .select('valor_unit').eq('comanda_id', id).eq('tipo', 'plano')
-      const temItemPlano = (itPlano || []).some(i => (parseFloat(i.valor_unit) || 0) > 0)
-      if (temItemPlano && pp && pp.plano_id && cmd.cliente_id) {
-        await ativarOuRenovarPlano({
-          cliente_id: cmd.cliente_id,
-          plano_id: pp.plano_id,
-          vendedor_id: pp.vendedor_id,
-          forma_pgto: data.forma_pgto,
-          assinatura_id: pp.assinatura_id || null
-        })
-        plano_renovado = true
-      }
-      // limpa o plano_pendente sempre (consumido ou descartado por não ter item de plano)
-      if (pp) {
-        await supabaseAdmin.from('comandas').update({ plano_pendente: null }).eq('id', id)
-      }
-    } catch (ePlano) {
-      console.error('[finalizar] renovar plano:', ePlano.message)
-      // não derruba a finalização: a comanda já está fechada. plano_renovado fica false
-      // e o widget cai no fallback (/assinaturas/cobrar).
-    }
+    const plano_renovado = await aplicarPlanoPendente(id, data.forma_pgto)
 
     return res.json({ ...data, plano_renovado })
   } catch (err) {
@@ -704,3 +786,6 @@ router.put('/:id/finalizar', autenticar, async (req, res) => {
 })
 
 module.exports = router
+module.exports.desfazerPlanoDaComanda = desfazerPlanoDaComanda
+module.exports.aplicarPlanoPendente = aplicarPlanoPendente
+module.exports.trocarBarbeiroDaComanda = trocarBarbeiroDaComanda
