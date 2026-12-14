@@ -1267,6 +1267,52 @@ router.post('/agendamentos/bloquear', autenticar, async (req, res) => {
   }
 })
 
+// POST /agendamentos/limpar-bloqueios — apaga de uma vez os bloqueios de um período
+// body: { colaboradores: [ids], data_ini: 'YYYY-MM-DD', data_fim: 'YYYY-MM-DD',
+//         incluir_folgas: bool, previa: bool }
+// Só apaga horários com status 'bloqueado' (nunca cliente). previa=true só conta.
+// Proprietário/gerente: qualquer barbeiro. Barbeiro: só a própria agenda.
+router.post('/agendamentos/limpar-bloqueios', autenticar, async (req, res) => {
+  try {
+    const b = req.body || {}
+    const re = /^\d{4}-\d{2}-\d{2}$/
+    let ids = Array.isArray(b.colaboradores) ? b.colaboradores.filter(Boolean) : (b.colaborador_id ? [b.colaborador_id] : [])
+    if (!ids.length) return res.status(400).json({ erro: 'Escolha o barbeiro' })
+    if (!re.test(b.data_ini || '') || !re.test(b.data_fim || '') || b.data_fim < b.data_ini) return res.status(400).json({ erro: 'Período inválido' })
+    const perfil = req.usuario && req.usuario.perfil
+    if (perfil !== 'proprietario' && perfil !== 'gerente') {
+      if (ids.length !== 1 || ids[0] !== req.usuario.id) return res.status(403).json({ erro: 'Você só pode limpar a sua agenda' })
+    }
+    const dias = (new Date(b.data_fim) - new Date(b.data_ini)) / 86400000
+    if (dias > 62) return res.status(400).json({ erro: 'Escolha no máximo 2 meses' })
+    const ini = new Date(b.data_ini + 'T00:00:00-03:00').toISOString()
+    const fim = new Date(new Date(b.data_fim + 'T00:00:00-03:00').getTime() + 86400000).toISOString()
+
+    const { count: nBloq, error: eC } = await supabaseAdmin.from('agendamentos').select('id', { count: 'exact', head: true })
+      .in('colaborador_id', ids).eq('status', 'bloqueado').gte('data_hora_ini', ini).lt('data_hora_ini', fim)
+    if (eC) throw eC
+    let nFolgas = 0
+    if (b.incluir_folgas) {
+      const { count } = await supabaseAdmin.from('folgas').select('id', { count: 'exact', head: true })
+        .in('colaborador_id', ids).eq('status', 'aprovada').gte('data_folga', b.data_ini).lte('data_folga', b.data_fim)
+      nFolgas = count || 0
+    }
+    if (b.previa) return res.json({ bloqueios: nBloq || 0, folgas: nFolgas })
+
+    const { error: eD } = await supabaseAdmin.from('agendamentos').delete()
+      .in('colaborador_id', ids).eq('status', 'bloqueado').gte('data_hora_ini', ini).lt('data_hora_ini', fim)
+    if (eD) throw eD
+    if (b.incluir_folgas && nFolgas) {
+      await supabaseAdmin.from('folgas').update({ status: 'cancelada' })
+        .in('colaborador_id', ids).eq('status', 'aprovada').gte('data_folga', b.data_ini).lte('data_folga', b.data_fim)
+    }
+    return res.json({ ok: true, bloqueios: nBloq || 0, folgas: nFolgas })
+  } catch (err) {
+    console.error('[limpar-bloqueios]', err.message)
+    return res.status(500).json({ erro: 'Erro ao limpar bloqueios' })
+  }
+})
+
 // ============================================================
 // BLOQUEIOS RECORRENTES (vários dias da semana + faixa de horário)
 // ============================================================
