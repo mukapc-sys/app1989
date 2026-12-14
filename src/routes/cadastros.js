@@ -594,6 +594,21 @@ router.post('/assinaturas/desvincular-vencidos', autenticar, exigirPerfil('propr
   }
 })
 
+// O Supabase devolve no MÁXIMO 1000 linhas por consulta. Com mais de 1000 assinaturas,
+// a lista vinha cortada (e cortada diferente a cada chamada): plano novo "sumia" e
+// cliente em dia aparecia vencido até a tela recarregar. Lê tudo em páginas.
+async function lerTodasPaginas(montarQuery) {
+  let out = [], from = 0
+  while (true) {
+    const { data, error } = await montarQuery().range(from, from + 999)
+    if (error) throw error
+    if (!data || !data.length) break
+    out = out.concat(data)
+    if (data.length < 1000 || from > 100000) break
+    from += 1000
+  }
+  return out
+}
 // GET /clientes-assinantes-ids — ids E nomes dos clientes assinantes (p/ a coroa na agenda)
 // Retorna também quem está VENCIDO/SUSPENSO (p/ a bolinha vermelha ao lado da coroa).
 router.get('/clientes-assinantes-ids', autenticar, exigirPerfil('proprietario','gerente','caixa','colaborador'), async (req, res) => {
@@ -604,9 +619,9 @@ router.get('/clientes-assinantes-ids', autenticar, exigirPerfil('proprietario','
     // com status='ativa' e data_renovacao no passado apareciam como em dia (coroa
     // sem a bolinha vermelha). Agora usa o mesmo critério da comanda (situacao-plano).
     const hoje = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10)
-    const { data } = await supabaseAdmin.from('assinaturas')
-      .select('cliente_id, status, data_renovacao, clientes(nome)').in('status', ['ativa','vencida','suspensa'])
-    const linhas = data || []
+    const linhas = await lerTodasPaginas(() => supabaseAdmin.from('assinaturas')
+      .select('id, cliente_id, status, data_renovacao, clientes(nome)').in('status', ['ativa','vencida','suspensa'])
+      .order('id'))
     // Em dia = status 'ativa' E ainda não passou da data de renovação.
     // Sem data cadastrada: não marca como vencido (evita bolinha vermelha errada).
     function estaEmDia(a) {
@@ -622,7 +637,12 @@ router.get('/clientes-assinantes-ids', autenticar, exigirPerfil('proprietario','
     const ids_vencidos = Array.from(new Set(vencidos.map(a => a.cliente_id).filter(Boolean)))
     const nomes_vencidos = Array.from(new Set(vencidos.map(a => a.clientes && a.clientes.nome).filter(Boolean)))
     return res.json({ ids, nomes, ids_vencidos, nomes_vencidos })
-  } catch (e) { return res.json({ ids: [], nomes: [], ids_vencidos: [], nomes_vencidos: [] }) }
+  } catch (e) {
+    // Antes devolvia lista VAZIA no erro (todos perdiam a coroa). Agora devolve erro
+    // e a tela mantém a última lista boa.
+    console.error('[clientes-assinantes-ids]', e.message)
+    return res.status(500).json({ erro: 'Erro ao carregar assinantes' })
+  }
 })
 // ============ SERVIÇOS ============
 router.get('/servicos', autenticar, async (req, res) => {
@@ -1017,15 +1037,16 @@ router.put('/planos/:id', autenticar, exigirPerfil('proprietario'), async (req, 
 router.get('/assinaturas', autenticar, exigirPerfil('proprietario','gerente','caixa'), async (req, res) => {
   try {
     limpezaVencidosThrottled()   // auto-limpa vencidos +45d (throttle 1x/h)
-    let q = supabaseAdmin
-      .from('assinaturas')
-      .select('*, clientes(id, nome, whatsapp, email, unidade_pref), planos(id, nome, valor_mensal), colaboradores!vendedor_id(id, nome)')
-      .order('data_renovacao')
     // Desvinculado (+45d) vira cliente comum e SAI da lista de assinantes.
     // Passe ?todas=1 para incluir os cancelados (ex.: auditoria/histórico).
-    if (!req.query.todas) q = q.neq('status', 'cancelada')
-    const { data, error } = await q
-    if (error) throw error
+    const data = await lerTodasPaginas(() => {
+      let q = supabaseAdmin
+        .from('assinaturas')
+        .select('*, clientes(id, nome, whatsapp, email, unidade_pref), planos(id, nome, valor_mensal), colaboradores!vendedor_id(id, nome)')
+        .order('data_renovacao').order('id')
+      if (!req.query.todas) q = q.neq('status', 'cancelada')
+      return q
+    })
     return res.json(data)
   } catch (err) {
     return res.status(500).json({ erro: 'Erro ao buscar assinaturas' })
@@ -1266,6 +1287,91 @@ router.post('/assinaturas/cobrar', autenticar, exigirPerfil('proprietario', 'ger
     return res.status(500).json({ erro: 'Erro ao processar o plano. Nada foi cobrado. ' + (err.message || '') })
   }
 })
+// ============ HORÁRIO DE FUNCIONAMENTO (padrão + períodos especiais) ============
+const { limparCacheHorario } = require('./horario-funcionamento')
+const _hm = v => { const m = String(v || '').match(/^(\d{1,2}):(\d{2})/); return m ? m[1].padStart(2, '0') + ':' + m[2] : null }
+// GET — padrão (7 dias) + períodos especiais em vigor ou futuros
+router.get('/horario-funcionamento', autenticar, async (req, res) => {
+  try {
+    const { data, error } = await supabaseAdmin.from('horario_funcionamento').select('*').is('unidade_id', null)
+      .order('data_ini', { ascending: true, nullsFirst: true }).order('dia_semana')
+    if (error) throw error
+    const hoje = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10)
+    const padrao = (data || []).filter(r => !r.data_ini)
+    const grupos = {}
+    ;(data || []).filter(r => r.data_ini && String(r.data_fim).slice(0, 10) >= hoje).forEach(r => {
+      const k = r.grupo || r.id
+      if (!grupos[k]) grupos[k] = { grupo: k, descricao: r.descricao, data_ini: r.data_ini, data_fim: r.data_fim,
+        fechado: r.fechado, hora_abre: r.hora_abre, hora_fecha: r.hora_fecha, dias: [] }
+      grupos[k].dias.push(r.dia_semana)
+    })
+    return res.json({ padrao, especiais: Object.values(grupos) })
+  } catch (err) {
+    console.error('[horario GET]', err.message)
+    return res.status(500).json({ erro: 'Erro ao buscar horário (rodou o SQL horario-funcionamento-criar?)' })
+  }
+})
+// PUT /horario-funcionamento/padrao — body { dias: [{ dia_semana, fechado, hora_abre, hora_fecha }] }
+router.put('/horario-funcionamento/padrao', autenticar, ADMIN, async (req, res) => {
+  try {
+    const dias = (req.body && req.body.dias) || []
+    const linhas = []
+    for (const d of dias) {
+      const ds = parseInt(d.dia_semana, 10)
+      if (!(ds >= 0 && ds <= 6)) continue
+      const fechado = !!d.fechado, a = _hm(d.hora_abre), f = _hm(d.hora_fecha)
+      if (!fechado && (!a || !f || a >= f)) return res.status(400).json({ erro: 'Horário inválido no dia ' + ds })
+      linhas.push({ descricao: 'Horário padrão', dia_semana: ds, fechado, hora_abre: fechado ? null : a, hora_fecha: fechado ? null : f })
+    }
+    if (linhas.length !== 7) return res.status(400).json({ erro: 'Envie os 7 dias da semana' })
+    const { error: eDel } = await supabaseAdmin.from('horario_funcionamento').delete().is('data_ini', null).is('unidade_id', null)
+    if (eDel) throw eDel
+    const { error } = await supabaseAdmin.from('horario_funcionamento').insert(linhas)
+    if (error) throw error
+    limparCacheHorario()
+    return res.json({ ok: true })
+  } catch (err) {
+    console.error('[horario padrao]', err.message)
+    return res.status(500).json({ erro: 'Erro ao salvar horário padrão' })
+  }
+})
+// POST /horario-funcionamento/especial — { descricao, data_ini, data_fim, dias:[1..5], fechado, hora_abre, hora_fecha }
+router.post('/horario-funcionamento/especial', autenticar, ADMIN, async (req, res) => {
+  try {
+    const b = req.body || {}
+    const re = /^\d{4}-\d{2}-\d{2}$/
+    if (!re.test(b.data_ini || '') || !re.test(b.data_fim || '') || b.data_fim < b.data_ini) return res.status(400).json({ erro: 'Período inválido' })
+    const dias = [...new Set((b.dias || []).map(n => parseInt(n, 10)).filter(n => n >= 0 && n <= 6))]
+    if (!dias.length) return res.status(400).json({ erro: 'Escolha os dias da semana' })
+    const fechado = !!b.fechado, a = _hm(b.hora_abre), f = _hm(b.hora_fecha)
+    if (!fechado && (!a || !f || a >= f)) return res.status(400).json({ erro: 'A abertura precisa ser antes do fechamento' })
+    const { randomUUID } = require('crypto')
+    const grupo = randomUUID()
+    const linhas = dias.map(ds => ({ grupo, descricao: (b.descricao || '').trim() || 'Horário especial',
+      data_ini: b.data_ini, data_fim: b.data_fim, dia_semana: ds, fechado, hora_abre: fechado ? null : a, hora_fecha: fechado ? null : f }))
+    const { error } = await supabaseAdmin.from('horario_funcionamento').insert(linhas)
+    if (error) throw error
+    limparCacheHorario()
+    return res.status(201).json({ ok: true, grupo })
+  } catch (err) {
+    console.error('[horario especial]', err.message)
+    return res.status(500).json({ erro: 'Erro ao salvar horário especial' })
+  }
+})
+router.delete('/horario-funcionamento/especial/:grupo', autenticar, ADMIN, async (req, res) => {
+  try {
+    const g = req.params.grupo
+    if (!/^[0-9a-f-]{36}$/i.test(g)) return res.status(400).json({ erro: 'Período inválido' })
+    const { error } = await supabaseAdmin.from('horario_funcionamento').delete().or(`grupo.eq.${g},id.eq.${g}`).not('data_ini', 'is', null)
+    if (error) throw error
+    limparCacheHorario()
+    return res.json({ ok: true })
+  } catch (err) {
+    console.error('[horario especial del]', err.message)
+    return res.status(500).json({ erro: 'Erro ao excluir horário especial' })
+  }
+})
+
 // ============ FERIADOS ============
 // Horário especial 09h-18h (igual sábado). Cadastrados por gerente/proprietário.
 router.get('/feriados', autenticar, async (req, res) => {
@@ -1295,6 +1401,7 @@ router.post('/feriados', autenticar, ADMIN, async (req, res) => {
       .upsert(reg, { onConflict: 'data' })
       .select().single()
     if (error) throw error
+    limparCacheHorario()
     return res.status(201).json(novo)
   } catch (err) {
     return res.status(500).json({ erro: 'Erro ao salvar feriado' })
@@ -1304,6 +1411,7 @@ router.delete('/feriados/:id', autenticar, ADMIN, async (req, res) => {
   try {
     const { error } = await supabaseAdmin.from('feriados').delete().eq('id', req.params.id)
     if (error) throw error
+    limparCacheHorario()
     return res.json({ ok: true })
   } catch (err) {
     return res.status(500).json({ erro: 'Erro ao excluir feriado' })

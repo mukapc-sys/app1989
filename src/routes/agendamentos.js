@@ -3,6 +3,7 @@ const router = express.Router()
 const { supabaseAdmin } = require('../config/supabase')
 const { autenticar, exigirPerfil } = require('../middleware/auth')
 const { enviarPushParaColaborador } = require('./push-pro')
+const { horarioDoDia } = require('./horario-funcionamento')
 
 // ============================================================
 // Status que OCUPAM o horário de um barbeiro.
@@ -113,19 +114,15 @@ router.get('/horarios-disponiveis', autenticar, async (req, res) => {
         .eq('colaborador_id', colaborador_id)
         .gte('data_ini', ini).lte('data_ini', fim)
     ])
-    // Horário de funcionamento por dia da semana:
-    //  Seg-Sex: 10h-20h · Sábado: 9h-18h · Domingo: fechado
-    const partesData = String(data).split('-').map(Number)
-    const dow = new Date(Date.UTC(partesData[0], partesData[1] - 1, partesData[2])).getUTCDay() // 0=Dom ... 6=Sáb
-    let inicio, fimDia
-    if (dow === 0) {
-      // Domingo fechado -> não gera nenhum slot
-      return res.json([])
-    } else if (dow === 6) {
-      inicio = 9 * 60; fimDia = 18 * 60   // Sábado
-    } else {
-      inicio = 10 * 60; fimDia = 20 * 60  // Seg-Sex
-    }
+    // Horário de funcionamento do dia (feriado > período especial > padrão), configurável no PRO
+    let unidadeCol = null
+    try {
+      const { data: c } = await supabaseAdmin.from('colaboradores').select('unidade_id').eq('id', colaborador_id).maybeSingle()
+      unidadeCol = c && c.unidade_id
+    } catch (_) {}
+    const hf = await horarioDoDia(data, unidadeCol)
+    if (!hf) return res.json([])   // fechado
+    const inicio = hf.abre, fimDia = hf.fecha
     const slots = []
     const passo = 30
     for (let min = inicio; min + parseInt(duracao) <= fimDia; min += passo) {

@@ -9,6 +9,7 @@ const bcrypt = require('bcryptjs')
 const jwt = require('jsonwebtoken')
 const { supabaseAdmin } = require('../config/supabase')
 const { enviarPushParaColaborador } = require('./push-pro')
+const { horarioDoDia } = require('./horario-funcionamento')
 // ============================================================
 // Busca de cliente por telefone — normalização robusta.
 // Mesmo critério do sync do AppBarber (tira DDI 55, compara 11 dígitos).
@@ -243,15 +244,13 @@ async function slotsDisponiveis(colaborador_id, data, duracao = 30) {
       .gte('inicio', ini).lte('inicio', fim),
     supabaseAdmin.from('feriados').select('*').eq('data', data),
   ])
-  const fer = (feriados || [])[0]
-  let hf
-  if (fer) {
-    if (fer.fechado) hf = null
-    else if (fer.hora_abre && fer.hora_fecha) hf = { abre: hmToMin(fer.hora_abre), fecha: hmToMin(fer.hora_fecha) }
-    else hf = { abre: 9 * 60, fecha: 18 * 60 }
-  } else {
-    hf = horarioFuncionamento(data, false)
-  }
+  // horário do dia: feriado > período especial > padrão (configurável no PRO)
+  let unidadeCol = null
+  try {
+    const { data: c } = await supabaseAdmin.from('colaboradores').select('unidade_id').eq('id', colaborador_id).maybeSingle()
+    unidadeCol = c && c.unidade_id
+  } catch (_) {}
+  const hf = await horarioDoDia(data, unidadeCol)
   const inicio = hf ? hf.abre : 0
   const fimDia = hf ? hf.fecha : 0
   const passo = 15
@@ -344,16 +343,7 @@ router.post('/agendar', async (req, res) => {
     const dataBR = `${_p.year}-${_p.month}-${_p.day}`
     let _hh = parseInt(_p.hour); if (_hh === 24) _hh = 0
     const minDia = _hh * 60 + parseInt(_p.minute)
-    const { data: ferAg } = await supabaseAdmin.from('feriados').select('*').eq('data', dataBR)
-    const _fa = (ferAg || [])[0]
-    let hfAg
-    if (_fa) {
-      if (_fa.fechado) hfAg = null
-      else if (_fa.hora_abre && _fa.hora_fecha) hfAg = { abre: hmToMin(_fa.hora_abre), fecha: hmToMin(_fa.hora_fecha) }
-      else hfAg = { abre: 9 * 60, fecha: 18 * 60 }
-    } else {
-      hfAg = horarioFuncionamento(dataBR, false)
-    }
+    const hfAg = await horarioDoDia(dataBR, col.unidade_id)
     const durAg = durServ
     if (!hfAg || minDia < hfAg.abre || minDia + durAg > hfAg.fecha) {
       return res.status(400).json({ erro: 'Esse horário está fora do funcionamento da barbearia' })
@@ -573,6 +563,70 @@ router.post('/cancelar-agendamento', async (req, res) => {
   } catch (e) {
     console.error('[publico/cancelar-agendamento]', e.message)
     return res.status(500).json({ erro: 'Erro ao cancelar' })
+  }
+})
+// ============================================================
+// POST /publico/excluir-conta — o PRÓPRIO cliente exclui a conta (exigência Apple/Google)
+//   body: { senha }  (+ token do cliente)
+//   - Apaga os dados pessoais (nome, WhatsApp, e-mail, CPF, nascimento, foto, senha).
+//   - Cancela os agendamentos futuros e o plano, e remove as notificações.
+//   - O histórico de atendimentos/comandas fica ANÔNIMO (controle financeiro da barbearia).
+//   - Cadastros antigos que foram juntados neste também são apagados (senão o login
+//     pelo número antigo cairia na conta excluída).
+// ============================================================
+router.post('/excluir-conta', autenticarCliente, async (req, res) => {
+  try {
+    const senha = String((req.body && req.body.senha) || '')
+    if (!senha) return res.status(400).json({ erro: 'Digite sua senha para confirmar.' })
+    const id = req.cliente.id
+    const { data: cli } = await supabaseAdmin.from('clientes')
+      .select('id,senha_hash,arquivado_motivo').eq('id', id).maybeSingle()
+    if (!cli || /^exclu[ií]do pelo cliente/.test(cli.arquivado_motivo || '')) {
+      return res.status(404).json({ erro: 'Conta não encontrada.' })
+    }
+    // senha: a do cadastro OU a de um cadastro antigo juntado neste (o login aceita as duas)
+    const { data: juntados } = await supabaseAdmin.from('clientes')
+      .select('id,senha_hash').like('arquivado_motivo', 'mesclado no cliente ' + id + '%')
+    const hashes = [cli.senha_hash].concat((juntados || []).map(j => j.senha_hash)).filter(Boolean)
+    if (!hashes.some(h => bcrypt.compareSync(senha, h))) return res.status(401).json({ erro: 'Senha incorreta.' })
+
+    const agoraIso = new Date().toISOString()
+    const anonimo = {
+      nome: 'Cliente excluído', whatsapp: null, email: null, emails_extras: [], cpf: null,
+      data_nasc: null, foto_url: null, senha_hash: null, reset_codigo: null, reset_expira: null,
+      observacoes: null, ativo: false,
+      arquivado_motivo: 'excluído pelo cliente em ' + agoraIso.slice(0, 10),
+    }
+    const ids = [id].concat((juntados || []).map(j => j.id))
+    // grava; se alguma coluna não existir nesta base, tira ela e tenta de novo
+    for (let tent = 0; tent < 8; tent++) {
+      const { error: eA } = await supabaseAdmin.from('clientes').update(anonimo).in('id', ids)
+      if (!eA) break
+      const m = /'([a-z_]+)' column|column "?([a-z_]+)"? (?:of relation "clientes" )?does not exist/i.exec(eA.message || '')
+      const col = m && (m[1] || m[2])
+      if (!col || !(col in anonimo) || col === 'nome' || col === 'whatsapp' || col === 'senha_hash') throw eA
+      delete anonimo[col]
+    }
+
+    // agendamentos futuros -> cancelados
+    try {
+      await supabaseAdmin.from('agendamentos').update({ status: 'cancelado' })
+        .in('cliente_id', ids).gt('data_hora_ini', agoraIso).in('status', ['agendado', 'confirmado'])
+    } catch (e) { console.error('[excluir-conta] agendamentos', e.message) }
+    // plano -> cancelado
+    try {
+      await supabaseAdmin.from('assinaturas').update({ status: 'cancelada' })
+        .in('cliente_id', ids).in('status', ['ativa', 'vencida', 'suspensa'])
+    } catch (e) { console.error('[excluir-conta] assinaturas', e.message) }
+    // notificações
+    try { await supabaseAdmin.from('push_inscricoes').delete().in('cliente_id', ids) }
+    catch (e) { console.error('[excluir-conta] push', e.message) }
+
+    console.log('[excluir-conta] cliente', id, 'excluiu a conta')
+    return res.json({ ok: true })
+  } catch (e) {
+    console.error('[publico/excluir-conta]', e.message)
+    return res.status(500).json({ erro: 'Não foi possível excluir agora. Tente de novo ou fale com a barbearia.' })
   }
 })
 // ============================================================
