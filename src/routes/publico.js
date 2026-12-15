@@ -97,7 +97,10 @@ function hmToMin(hm) {
 // ============================================================
 const STATUS_OCUPA_HORARIO = ['agendado', 'confirmado', 'andamento', 'bloqueado', 'concluido']
 function tokenCliente(c) {
-  return jwt.sign({ id: c.id, tipo: 'cliente', nome: c.nome }, process.env.JWT_SECRET, { expiresIn: '30d' })
+  // 365 dias e renovado a cada abertura do app (GET /publico/eu): o cliente só
+  // precisa entrar de novo se ficar 1 ano sem abrir o app. Antes era 30 dias sem
+  // renovação — quem vinha 1x por mês caía no login quase toda vez.
+  return jwt.sign({ id: c.id, tipo: 'cliente', nome: c.nome }, process.env.JWT_SECRET, { expiresIn: '365d' })
 }
 function autenticarCliente(req, res, next) {
   try {
@@ -832,7 +835,7 @@ router.get('/eu', autenticarCliente, async (req, res) => {
     const { data, error } = await supabaseAdmin.from('clientes')
       .select('id,nome,whatsapp,foto_url').eq('id', req.cliente.id).single()
     if (error) throw error
-    return res.json(data)
+    return res.json({ ...data, token: tokenCliente(data) })   // sessão renovada
   } catch (e) {
     console.error('[publico/eu]', e.message)
     return res.status(500).json({ erro: 'Erro ao carregar perfil' })
