@@ -1271,7 +1271,7 @@ router.post('/agendamentos/bloquear', autenticar, async (req, res) => {
 // body: { colaboradores: [ids], data_ini: 'YYYY-MM-DD', data_fim: 'YYYY-MM-DD',
 //         incluir_folgas: bool, previa: bool }
 // Só apaga horários com status 'bloqueado' (nunca cliente). previa=true só conta.
-// Proprietário/gerente: qualquer barbeiro. Barbeiro: só a própria agenda.
+// Proprietário/gerente: qualquer barbeiro. Caixa: barbeiros da própria unidade. Barbeiro: só a própria agenda.
 router.post('/agendamentos/limpar-bloqueios', autenticar, async (req, res) => {
   try {
     const b = req.body || {}
@@ -1280,7 +1280,15 @@ router.post('/agendamentos/limpar-bloqueios', autenticar, async (req, res) => {
     if (!ids.length) return res.status(400).json({ erro: 'Escolha o barbeiro' })
     if (!re.test(b.data_ini || '') || !re.test(b.data_fim || '') || b.data_fim < b.data_ini) return res.status(400).json({ erro: 'Período inválido' })
     const perfil = req.usuario && req.usuario.perfil
-    if (perfil !== 'proprietario' && perfil !== 'gerente') {
+    if (perfil === 'caixa') {
+      // caixa: qualquer barbeiro da própria unidade
+      if (req.usuario.unidade_id) {
+        const { data: cs, error: eU } = await supabaseAdmin.from('colaboradores').select('id,unidade_id').in('id', ids)
+        if (eU) throw eU
+        if ((cs || []).length !== ids.length || (cs || []).some(c => c.unidade_id && c.unidade_id !== req.usuario.unidade_id))
+          return res.status(403).json({ erro: 'Você só pode limpar a agenda dos barbeiros da sua unidade' })
+      }
+    } else if (perfil !== 'proprietario' && perfil !== 'gerente') {
       if (ids.length !== 1 || ids[0] !== req.usuario.id) return res.status(403).json({ erro: 'Você só pode limpar a sua agenda' })
     }
     const dias = (new Date(b.data_fim) - new Date(b.data_ini)) / 86400000
