@@ -483,6 +483,38 @@ router.put('/clientes/:id', autenticar, async (req, res) => {
     return res.status(500).json({ erro: 'Erro ao atualizar cliente' })
   }
 })
+// GET /clientes/:id/convenio — empresa do convênio do cliente (null = não é conveniado)
+router.get('/clientes/:id/convenio', autenticar, async (req, res) => {
+  try {
+    const { data, error } = await supabaseAdmin.from('clientes').select('convenio_empresa, convenio_desde').eq('id', req.params.id).maybeSingle()
+    if (error) throw error
+    return res.json({ empresa: (data && data.convenio_empresa) || null, desde: (data && data.convenio_desde) || null })
+  } catch (err) {
+    return res.json({ empresa: null, desde: null, aviso: 'Rode o SQL do convênio' })
+  }
+})
+// GET /convenios — clientes conveniados (para conferir e tirar quem saiu da empresa)
+router.get('/convenios', autenticar, exigirPerfil('proprietario','gerente','caixa'), async (req, res) => {
+  try {
+    const { data, error } = await supabaseAdmin.from('clientes').select('id, nome, whatsapp, convenio_empresa, convenio_desde')
+      .not('convenio_empresa', 'is', null).order('convenio_empresa').order('nome')
+    if (error) throw error
+    return res.json(data || [])
+  } catch (err) {
+    return res.status(500).json({ erro: 'Erro ao listar conveniados: ' + err.message })
+  }
+})
+// PUT /clientes/:id/convenio — marca/tira o convênio direto no cadastro. body: { empresa | null }
+router.put('/clientes/:id/convenio', autenticar, exigirPerfil('proprietario','gerente','caixa'), async (req, res) => {
+  try {
+    const empresa = (req.body && typeof req.body.empresa === 'string' && req.body.empresa.trim()) ? req.body.empresa.trim().slice(0, 80) : null
+    const { error } = await supabaseAdmin.from('clientes').update({ convenio_empresa: empresa, convenio_desde: empresa ? new Date().toISOString() : null }).eq('id', req.params.id)
+    if (error) throw error
+    return res.json({ ok: true, empresa })
+  } catch (err) {
+    return res.status(500).json({ erro: 'Erro ao salvar convênio: ' + err.message })
+  }
+})
 // GET /clientes/:id/situacao-plano — situação completa p/ a comanda (coroa, zerar, renovar)
 router.get('/clientes/:id/situacao-plano', autenticar, exigirPerfil('proprietario','gerente','caixa','colaborador'), async (req, res) => {
   try {
@@ -1001,23 +1033,33 @@ router.get('/planos', autenticar, async (req, res) => {
     return res.status(500).json({ erro: 'Erro ao buscar planos' })
   }
 })
-router.post('/planos', autenticar, exigirPerfil('proprietario'), async (req, res) => {
+router.post('/planos', autenticar, ADMIN, async (req, res) => {
   try {
-    const { servico_ids, ...plano } = req.body
+    const { servico_ids } = req.body || {}
+    const b = req.body || {}
+    const nome = String(b.nome || '').trim()
+    const valor = parseFloat(b.valor_mensal)
+    if (!nome) return res.status(400).json({ erro: 'Informe o nome do plano' })
+    if (isNaN(valor) || valor <= 0) return res.status(400).json({ erro: 'Informe o valor do plano' })
+    const plano = { nome, valor_mensal: valor, ativo: true,
+      visitas_semana: Math.max(1, parseInt(b.visitas_semana, 10) || 1),
+      fichas_bar_mes: Math.max(0, parseInt(b.fichas_bar_mes, 10) || 0) }
+    if (typeof b.descricao === 'string') plano.descricao = b.descricao.trim()
     const { data, error } = await supabaseAdmin.from('planos').insert(plano).select().single()
     if (error) throw error
     if (servico_ids?.length) {
-      const rows = servico_ids.map(s => ({ plano_id: data.id, servico_id: s.id, limite_mes: s.limite || null }))
+      const rows = servico_ids.map(s => ({ plano_id: data.id, servico_id: (s && s.id) || s, limite_mes: (s && s.limite) || null }))
       await supabaseAdmin.from('plano_servicos').insert(rows)
     }
     return res.status(201).json(data)
   } catch (err) {
-    return res.status(500).json({ erro: 'Erro ao criar plano' })
+    console.error('[planos POST]', err.message)
+    return res.status(500).json({ erro: 'Erro ao criar plano: ' + err.message })
   }
 })
-// PUT /planos/:id — edita nome, valor, visitas e fichas do plano (só Proprietário).
+// PUT /planos/:id — edita nome, valor, visitas e fichas do plano (proprietário e gerente).
 // O novo valor vale para vendas novas e para as próximas renovações.
-router.put('/planos/:id', autenticar, exigirPerfil('proprietario'), async (req, res) => {
+router.put('/planos/:id', autenticar, ADMIN, async (req, res) => {
   try {
     const b = req.body || {}, upd = {}
     if (typeof b.nome === 'string' && b.nome.trim()) upd.nome = b.nome.trim()
@@ -1025,10 +1067,22 @@ router.put('/planos/:id', autenticar, exigirPerfil('proprietario'), async (req, 
     if (b.visitas_semana != null) { const v = parseInt(b.visitas_semana, 10); if (v > 0) upd.visitas_semana = v }
     if (b.fichas_bar_mes != null) { const v = parseInt(b.fichas_bar_mes, 10); if (v >= 0) upd.fichas_bar_mes = v }
     if (b.ativo === false) upd.ativo = false
-    if (!Object.keys(upd).length) return res.status(400).json({ erro: 'Nada para alterar' })
-    const { data, error } = await supabaseAdmin.from('planos').update(upd).eq('id', req.params.id).select().single()
-    if (error) throw error
-    return res.json(data)
+    const trocaServ = Array.isArray(b.servico_ids)
+    if (!Object.keys(upd).length && !trocaServ) return res.status(400).json({ erro: 'Nada para alterar' })
+    let data = null
+    if (Object.keys(upd).length) {
+      const r = await supabaseAdmin.from('planos').update(upd).eq('id', req.params.id).select().single()
+      if (r.error) throw r.error
+      data = r.data
+    }
+    if (trocaServ) {
+      // serviços cobertos pelo plano: substitui a lista inteira
+      const { error: eD } = await supabaseAdmin.from('plano_servicos').delete().eq('plano_id', req.params.id)
+      if (eD) throw eD
+      const rows = b.servico_ids.filter(Boolean).map(sid => ({ plano_id: req.params.id, servico_id: (sid && sid.id) || sid, limite_mes: null }))
+      if (rows.length) { const { error: eI } = await supabaseAdmin.from('plano_servicos').insert(rows); if (eI) throw eI }
+    }
+    return res.json(data || { id: req.params.id })
   } catch (err) {
     console.error('[planos PUT]', err.message)
     return res.status(500).json({ erro: 'Erro ao atualizar plano: ' + err.message })
@@ -1182,9 +1236,14 @@ router.post('/assinaturas/cobrar', autenticar, exigirPerfil('proprietario', 'ger
       antes = { data_renovacao: atual.data_renovacao, status: atual.status, vendedor_id: atual.vendedor_id, vendedor_id_2: atual.vendedor_id_2, valor_split_1: atual.valor_split_1, forma_pgto: atual.forma_pgto, plano_id: atual.plano_id }
       // Dia fixo do contrato (data_inicio). Base de contagem = vencimento atual.
       const baseRenov = atual.data_renovacao ? String(atual.data_renovacao).slice(0, 10) : hoje
+      // Plano CANCELADO voltando = contrato novo: dia do plano vira hoje, vence em 1 mês.
+      const limite45 = new Date(Date.now() - 3 * 3600 * 1000 - 45 * 24 * 3600 * 1000).toISOString().slice(0, 10)
+      const reativando = String(atual.status) === 'cancelada' || baseRenov < limite45
       // pagou com o vencimento já no passado: SEMPRE avança (senão o plano seguia 'vencido' mesmo pago)
-      const novaData = dataVencManual || ((jaRenovouNoCiclo && baseRenov >= hoje) ? baseRenov : proximaRenovacao(baseRenov, atual.data_inicio))   // manual tem prioridade
+      const novaData = dataVencManual || (reativando ? proximaRenovacao(hoje, hoje)
+        : ((jaRenovouNoCiclo && baseRenov >= hoje) ? baseRenov : proximaRenovacao(baseRenov, atual.data_inicio)))   // manual tem prioridade
       const { data: upd, error: eU } = await supabaseAdmin.from('assinaturas').update({
+        ...(reativando ? { data_inicio: hoje } : {}),
         plano_id, status: 'ativa', data_renovacao: novaData,
         vendedor_id, vendedor_id_2, valor_split_1: valSplit1,
         forma_pgto, atualizado_em: new Date().toISOString()

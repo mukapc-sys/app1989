@@ -10,6 +10,7 @@ const jwt = require('jsonwebtoken')
 const { supabaseAdmin } = require('../config/supabase')
 const { enviarPushParaColaborador } = require('./push-pro')
 const { horarioDoDia } = require('./horario-funcionamento')
+const { precoConvenio, empresaConvenio, precoServicoCliente } = require('./convenio')
 // ============================================================
 // Busca de cliente por telefone — normalização robusta.
 // Mesmo critério do sync do AppBarber (tira DDI 55, compara 11 dígitos).
@@ -185,9 +186,11 @@ router.get('/servicos', async (req, res) => {
     const { colaborador_id } = req.query
     // Todos os serviços ativos e disponíveis online
     const { data: todos, error } = await supabaseAdmin.from('servicos')
-      .select('id,nome,duracao_min,valor,disponivel_online,ativo,restrito_barbeiro')
+      .select('*')
       .eq('ativo', true).eq('disponivel_online', true).order('nome')
     if (error) throw error
+    // valor convênio de cada serviço (cliente conveniado vê esse preço no app)
+    ;(todos || []).forEach(s => { s.valor_convenio = precoConvenio(s) })
     // Vínculos do barbeiro escolhido (colaborador_servicos)
     let vinc = []
     if (colaborador_id) {
@@ -326,7 +329,7 @@ router.post('/agendar', async (req, res) => {
     if (!col || !col.ativo) return res.status(400).json({ erro: 'Barbeiro indisponível' })
     // serviço -> duração/valor
     const { data: sv } = await supabaseAdmin.from('servicos')
-      .select('id,nome,duracao_min,valor').eq('id', servico_id).single()
+      .select('*').eq('id', servico_id).single()
     if (!sv) return res.status(400).json({ erro: 'Serviço inválido' })
     // TEMPO INDIVIDUAL do barbeiro para ESTE serviço (ex.: iniciante leva 30 no que
     // normalmente é 15). Se configurado, manda; senão usa a duração padrão do serviço.
@@ -390,7 +393,7 @@ router.post('/agendar', async (req, res) => {
       data_hora_ini: ini.toISOString(),
       data_hora_fim: fim.toISOString(),
       status: 'agendado',
-      valor: sv.valor || 0,
+      valor: (await precoServicoCliente(sv, cliente_id)) || 0,
       canal_origem: 'online',
       colaborador_id,
       unidade_id: col.unidade_id,
@@ -835,7 +838,8 @@ router.get('/eu', autenticarCliente, async (req, res) => {
     const { data, error } = await supabaseAdmin.from('clientes')
       .select('id,nome,whatsapp,foto_url').eq('id', req.cliente.id).single()
     if (error) throw error
-    return res.json({ ...data, token: tokenCliente(data) })   // sessão renovada
+    const convenio_empresa = await empresaConvenio(data.id)
+    return res.json({ ...data, convenio_empresa, token: tokenCliente(data) })   // sessão renovada
   } catch (e) {
     console.error('[publico/eu]', e.message)
     return res.status(500).json({ erro: 'Erro ao carregar perfil' })

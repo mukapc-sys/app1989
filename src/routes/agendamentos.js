@@ -4,6 +4,7 @@ const { supabaseAdmin } = require('../config/supabase')
 const { autenticar, exigirPerfil } = require('../middleware/auth')
 const { enviarPushParaColaborador } = require('./push-pro')
 const { horarioDoDia } = require('./horario-funcionamento')
+const { precoServicoCliente } = require('./convenio')
 
 // ============================================================
 // Status que OCUPAM o horário de um barbeiro.
@@ -160,7 +161,7 @@ router.post('/', autenticar, async (req, res) => {
     }
     // Busca duração do serviço
     const { data: servico } = await supabaseAdmin
-      .from('servicos').select('duracao_min, valor, nome').eq('id', servico_id).single()
+      .from('servicos').select('*').eq('id', servico_id).single()
     if (!servico) return res.status(404).json({ erro: 'Serviço não encontrado' })
     // TEMPO DE ATENDIMENTO: quem está agendando (caixa, gerente ou barbeiro) pode
     // definir a duração — o mesmo "cabelo e barba" leva 15 ou 45 min dependendo do
@@ -210,7 +211,7 @@ router.post('/', autenticar, async (req, res) => {
         unidade_id,
         data_hora_ini: ini.toISOString(),
         data_hora_fim: fim.toISOString(),
-        valor:         servico.valor,
+        valor:         await precoServicoCliente(servico, cliente_id),
         observacao:    observacao || null,
         encaixe:       ehEncaixe,
         status:        'agendado',
@@ -273,8 +274,9 @@ router.post('/recorrente', autenticar, exigirPerfil('proprietario', 'gerente', '
       return res.status(403).json({ erro: 'Você só pode marcar recorrente na sua agenda.' })
     }
 
-    const { data: servico } = await supabaseAdmin.from('servicos').select('duracao_min, valor, nome').eq('id', servico_id).single()
+    const { data: servico } = await supabaseAdmin.from('servicos').select('*').eq('id', servico_id).single()
     if (!servico) return res.status(404).json({ erro: 'Serviço não encontrado' })
+    const valorAg = await precoServicoCliente(servico, cliente_id)
     let dur = parseInt(req.body.duracao || req.body.duracao_min, 10)
     if (!dur || isNaN(dur) || dur < 5 || dur > 480) {
       let durPadrao = servico.duracao_min || 30
@@ -318,7 +320,7 @@ router.post('/recorrente', autenticar, exigirPerfil('proprietario', 'gerente', '
         colaborador_id, cliente_id: cliente_id || null, cliente_nome: cliente_nome || null,
         servico_id, unidade_id,
         data_hora_ini: ini.toISOString(), data_hora_fim: fim.toISOString(),
-        valor: servico.valor, encaixe: false, status: 'agendado',
+        valor: valorAg, encaixe: false, status: 'agendado',
         observacao: ((observacao ? String(observacao).trim() + ' · ' : '') + 'Recorrente ' + grupo).slice(0, 500),
         canal_origem: 'sistema', criado_por: req.usuario.id,
       })

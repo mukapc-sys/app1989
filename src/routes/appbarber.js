@@ -4,6 +4,7 @@ const { supabaseAdmin } = require('../config/supabase')
 const { autenticar, exigirPerfil } = require('../middleware/auth')
 const { sincronizarUnidade, processarAgendamentos, carregarDeParas } = require('./appbarber-sync')
 const { sincronizarBaixaComanda } = require('./estoque-sync')
+const { creditarPontosComanda } = require('./pontos')
 
 const ADM = ['proprietario', 'gerente']
 
@@ -348,6 +349,7 @@ router.post('/finalizar/:id', autenticar, exigirPerfil('proprietario', 'gerente'
         const agRef = cmdR.agendamento_id || ab.agendamento_id
         if (agRef) await supabaseAdmin.from('agendamentos').update({ status: 'concluido', valor: subR }).eq('id', agRef)
         await sincronizarBaixaComanda(cmdR.id, { unidade_id: cmdR.unidade_id || ab.unidade_id, responsavel_id: cmdR.colaborador_id || ab.colaborador_id })
+        await creditarPontosComanda(cmdR.id)
         return res.json({ ok: true, refinalizado: true, comanda_id: cmdR.id, agendamento_id: agRef, total: subR })
       }
     }
@@ -492,6 +494,7 @@ router.post('/finalizar/:id', autenticar, exigirPerfil('proprietario', 'gerente'
       try {
         // fonte única e idempotente (baixa só a diferença)
         await sincronizarBaixaComanda(comandaId, { unidade_id: ab.unidade_id, responsavel_id: ab.colaborador_id })
+        await creditarPontosComanda(comandaId)
       } catch (eEstoque) {
         console.error('[appbarber/finalizar estoque]', eEstoque.message)
       }

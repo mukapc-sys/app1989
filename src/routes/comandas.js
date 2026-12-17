@@ -5,6 +5,8 @@ const { autenticar, exigirPerfil } = require('../middleware/auth')
 const { validarSenhaAutorizacao } = require('../middleware/autorizacao')
 const { exigirFuncao, podeFuncao } = require('./permissoes')
 const { sincronizarBaixaComanda } = require('./estoque-sync')
+const { precoConvenio, empresaConvenio, precoServicoCliente } = require('./convenio')
+const { creditarPontosComanda } = require('./pontos')
 
 // TRAVA DE CAIXA: nenhum movimento (finalizar, vender, lançar item) pode ocorrer com
 // o caixa da unidade FECHADO. Checa se existe sessão 'aberto' para a unidade.
@@ -302,6 +304,7 @@ router.post('/:id/estornar', autenticar, exigirPerfil('proprietario','gerente','
 
     // Devolve ao estoque o que esta comanda tinha baixado (venda desfeita).
     await sincronizarBaixaComanda(req.params.id, { zerar: true })
+    await creditarPontosComanda(req.params.id, { zerar: true })   // tira os pontos que a comanda deu
     // Desfaz o plano que esta comanda renovou/ativou (volta a data e tira as fichas).
     await desfazerPlanoDaComanda(req.params.id)
 
@@ -430,6 +433,7 @@ router.post('/avulsa', autenticar, exigirPerfil('proprietario','gerente','colabo
     // baixa de estoque pelos itens gravados (fonte única, idempotente)
     if (produtosVendidos.length) {
       await sincronizarBaixaComanda(comanda.id, { unidade_id: fin.unidade_id, responsavel_id: fin.colaborador_id })
+      await creditarPontosComanda(comanda.id)
     }
     return res.status(201).json(fin)
   } catch (err) {
@@ -448,10 +452,12 @@ router.post('/:id/itens', autenticar, async (req, res) => {
     let descricao, valor_unit, ficha_bar = false
 
     if (tipo === 'servico' && servico_id) {
-      const { data: s } = await supabaseAdmin.from('servicos').select('nome, valor').eq('id', servico_id).single()
+      const { data: s } = await supabaseAdmin.from('servicos').select('*').eq('id', servico_id).single()
       if (!s) return res.status(404).json({ erro: 'Serviço não encontrado' })
       descricao  = s.nome
-      valor_unit = s.valor
+      // cliente conveniado paga o valor convênio do serviço
+      const { data: cmdCli } = await supabaseAdmin.from('comandas').select('cliente_id').eq('id', comanda_id).single()
+      valor_unit = await precoServicoCliente(s, cmdCli && cmdCli.cliente_id)
     } else if (tipo === 'produto' && produto_id) {
       const { data: p } = await supabaseAdmin.from('produtos')
         .select('nome, valor_venda, categorias_produto(paga_comissao)').eq('id', produto_id).single()
@@ -483,6 +489,48 @@ router.post('/:id/itens', autenticar, async (req, res) => {
     return res.status(201).json(data)
   } catch (err) {
     return res.status(500).json({ erro: 'Erro ao adicionar item' })
+  }
+})
+
+// POST /comandas/:id/convenio — marca/desmarca o cliente da comanda como conveniado.
+// body: { empresa: 'Nome da empresa' }  ou  { empresa: null } para tirar o convênio.
+// Salva no CADASTRO do cliente (vale nas próximas vezes e no app) e reprecifica
+// os serviços desta comanda (convênio <-> preço normal). Itens de plano não mudam.
+router.post('/:id/convenio', autenticar, async (req, res) => {
+  try {
+    const { data: cmd } = await supabaseAdmin.from('comandas').select('id, cliente_id, status').eq('id', req.params.id).single()
+    if (!cmd) return res.status(404).json({ erro: 'Comanda não encontrada' })
+    if (!cmd.cliente_id) return res.status(400).json({ erro: 'Vincule o cliente à comanda antes de marcar convênio.' })
+    const empresa = (req.body && typeof req.body.empresa === 'string' && req.body.empresa.trim()) ? req.body.empresa.trim().slice(0, 80) : null
+    // manter=true: só confere os preços (tela abrindo a comanda de quem já é conveniado)
+    const manter = !!(req.body && req.body.manter)
+    if (!manter) {
+      const { error: eC } = await supabaseAdmin.from('clientes').update({
+        convenio_empresa: empresa, convenio_desde: empresa ? new Date().toISOString() : null
+      }).eq('id', cmd.cliente_id)
+      if (eC) throw eC
+    }
+    const itensAtualizados = []
+    if (cmd.status === 'aberta') {
+      const { data: its } = await supabaseAdmin.from('itens_comanda')
+        .select('id, tipo, servico_id, valor_unit').eq('comanda_id', cmd.id).eq('tipo', 'servico').not('servico_id', 'is', null)
+      const ids = [...new Set((its || []).map(i => i.servico_id))]
+      const { data: servs } = ids.length ? await supabaseAdmin.from('servicos').select('*').in('id', ids) : { data: [] }
+      const mapa = {}; (servs || []).forEach(sv => { mapa[sv.id] = sv })
+      for (const it of (its || [])) {
+        const sv = mapa[it.servico_id]; if (!sv) continue
+        const novo = empresa ? precoConvenio(sv) : (parseFloat(sv.valor) || 0)
+        if (Math.abs(novo - (parseFloat(it.valor_unit) || 0)) < 0.005) continue
+        // conferência automática: só troca quem está no preço normal (não desfaz valor digitado à mão)
+        if (manter && Math.abs((parseFloat(it.valor_unit) || 0) - (parseFloat(sv.valor) || 0)) >= 0.005) continue
+        await supabaseAdmin.from('itens_comanda').update({ valor_unit: novo }).eq('id', it.id)
+        itensAtualizados.push({ id: it.id, valor_unit: novo })
+      }
+    }
+    return res.json({ ok: true, empresa, itens: itensAtualizados })
+  } catch (err) {
+    console.error('[comandas/convenio]', err.message)
+    return res.status(500).json({ erro: 'Erro ao salvar convênio: ' + err.message })
   }
 })
 
@@ -584,10 +632,17 @@ async function ativarOuRenovarPlano({ cliente_id, plano_id, vendedor_id, forma_p
     antes = { status: atual.status, data_renovacao: atual.data_renovacao, plano_id: atual.plano_id,
               vendedor_id: atual.vendedor_id, forma_pgto: atual.forma_pgto }
     const baseRenov = atual.data_renovacao ? String(atual.data_renovacao).slice(0, 10) : hoje
+    // Plano CANCELADO (cliente sumiu +45 dias) voltando: é um contrato novo — o dia do plano
+    // passa a ser o dia de hoje e vence daqui a 1 mês. Antes mantinha o dia antigo e podia
+    // vencer em poucos dias (pagava hoje e na semana seguinte já aparecia vencido).
+    const limite45 = new Date(Date.now() - 3 * 3600 * 1000 - 45 * 24 * 3600 * 1000).toISOString().slice(0, 10)
+    const reativando = String(atual.status) === 'cancelada' || baseRenov < limite45
     // já renovado no ciclo: mantém a data atual; senão avança pro próximo dia-fixo.
     // pagou com o vencimento já no passado: SEMPRE avança (senão o plano seguia 'vencido' mesmo pago)
-    const novaData = dataVencManual || ((jaRenovouNoCiclo && baseRenov >= hoje) ? baseRenov : proximaRenovacao(baseRenov, atual.data_inicio))
+    const novaData = dataVencManual || (reativando ? proximaRenovacao(hoje, hoje)
+      : ((jaRenovouNoCiclo && baseRenov >= hoje) ? baseRenov : proximaRenovacao(baseRenov, atual.data_inicio)))
     const { data: upd, error: eU } = await supabaseAdmin.from('assinaturas').update({
+      ...(reativando ? { data_inicio: hoje } : {}),
       plano_id, status: 'ativa', data_renovacao: novaData,
       vendedor_id, vendedor_id_2: atual.vendedor_id_2, valor_split_1: atual.valor_split_1,
       forma_pgto: forma_pgto || atual.forma_pgto, atualizado_em: new Date().toISOString()
@@ -759,6 +814,7 @@ router.put('/:id/finalizar', autenticar, async (req, res) => {
     // Baixa de estoque: só a DIFERENÇA (idempotente — re-finalizar após reabrir não baixa 2x;
     // item removido na correção volta ao estoque; produto zerado também baixa).
     await sincronizarBaixaComanda(id, { unidade_id: data.unidade_id, responsavel_id: data.colaborador_id })
+    await creditarPontosComanda(id)   // pontos do cliente (serviço + mensalidade)
 
     // CONSUMO DE FICHAS: feito pelo GATILHO trg_consumir_fichas (na tabela comandas,
     // quando status vira 'finalizada'). A chamada manual que existia aqui foi REMOVIDA

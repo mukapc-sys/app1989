@@ -6,6 +6,7 @@ const { autenticar, exigirPerfil } = require('../middleware/auth')
 const { validarSenhaAutorizacao } = require('../middleware/autorizacao')
 const { enviarPushParaColaborador } = require('./push-pro')
 const { sincronizarBaixaComanda } = require('./estoque-sync')
+const { creditarPontosComanda } = require('./pontos')
 
 const ADMIN    = exigirPerfil('proprietario')
 const ADM_GER  = exigirPerfil('proprietario','gerente')
@@ -55,6 +56,7 @@ async function estornarComandasDoAgendamento(agendamentoId) {
       }
       // 2) devolve ao estoque o que esta comanda tinha baixado (venda desfeita)
       await sincronizarBaixaComanda(c.id, { zerar: true })
+      await creditarPontosComanda(c.id, { zerar: true })
       // 3) apaga a comanda (tira do caixa e do faturamento)
       const { error: eDel } = await supabaseAdmin.from('comandas').delete().eq('id', c.id)
       if (!eDel) estornadas++
@@ -683,12 +685,14 @@ router.get('/cashback/saldo/:cliente_id', autenticar, async (req, res) => {
 
 // POST /cashback/resgatar — debita pontos do cliente (usados como desconto em produtos).
 // body: { cliente_id, comanda_id?, pontos }. Revalida tudo no servidor (30 pts = R$1).
+// Resgate de pontos: 25 pts = R$1 (150 pts = R$6), máx 150 pts por unidade de produto.
+const PTS_POR_REAL = 25
 router.post('/cashback/resgatar', autenticar, async (req, res) => {
   try {
     const { cliente_id, comanda_id } = req.body || {}
     let pontos = parseInt(req.body && req.body.pontos) || 0
     if (!cliente_id || pontos <= 0) return res.json({ pontos_usados: 0 })
-    pontos = Math.floor(pontos / 30) * 30   // sempre múltiplo de 30 (30 pts = R$1)
+    pontos = Math.floor(pontos / PTS_POR_REAL) * PTS_POR_REAL   // múltiplo de 25 (150 pts = R$6)
     // sem teto por comanda (mantém o limite por produto + saldo do cliente)
     if (pontos <= 0) return res.json({ pontos_usados: 0 })
 
@@ -705,7 +709,7 @@ router.post('/cashback/resgatar', autenticar, async (req, res) => {
       .select('id,saldo').eq('cliente_id', cliente_id).single()
     const saldo = (carteira && carteira.saldo) ? carteira.saldo : 0
     if (!carteira || saldo <= 0) return res.json({ pontos_usados: 0 })
-    if (pontos > saldo) pontos = Math.floor(saldo / 30) * 30
+    if (pontos > saldo) pontos = Math.floor(saldo / PTS_POR_REAL) * PTS_POR_REAL
     if (pontos <= 0) return res.json({ pontos_usados: 0 })
 
     await supabaseAdmin.from('carteira_pontos').update({ saldo: saldo - pontos }).eq('id', carteira.id)
@@ -733,7 +737,7 @@ router.post('/cashback/definir-resgate', autenticar, async (req, res) => {
 
     let pedido = parseInt(req.body && req.body.pontos) || 0
     if (pedido < 0) pedido = 0
-    pedido = Math.floor(pedido / 30) * 30            // sempre múltiplo de 30 (30 pts = R$1)
+    pedido = Math.floor(pedido / PTS_POR_REAL) * PTS_POR_REAL   // múltiplo de 25 (150 pts = R$6)
     // sem teto por comanda (mantém o limite por produto + saldo do cliente)
 
     // Quanto já estava resgatado NESTA comanda (X). É o ponto de partida do ajuste.
@@ -751,7 +755,7 @@ router.post('/cashback/definir-resgate', autenticar, async (req, res) => {
       if (String(it.tipo || '').toLowerCase() === 'produto') {
         const vUnit = parseFloat(it.valor_unit) || 0
         const qtd = parseInt(it.quantidade) || 1
-        limiteProdutos += qtd * Math.min(150, Math.floor(vUnit) * 30)   // 150 pts por UNIDADE
+        limiteProdutos += qtd * Math.min(150, Math.floor(vUnit) * PTS_POR_REAL)   // 150 pts por UNIDADE
       }
     }
     // sem teto por comanda: limiteProdutos = soma dos limites por produto (sem corte de 600)
@@ -765,7 +769,7 @@ router.post('/cashback/definir-resgate', autenticar, async (req, res) => {
 
     // Valor final = pedido, cortado pelo limite de produtos E pelo disponível.
     let novo = Math.min(pedido, limiteProdutos)
-    novo = Math.min(novo, Math.floor(disponivel / 30) * 30)
+    novo = Math.min(novo, Math.floor(disponivel / PTS_POR_REAL) * PTS_POR_REAL)
     if (novo < 0) novo = 0
 
     // Ajuste por diferença: delta sai da carteira (delta>0 debita, delta<0 devolve).
@@ -795,6 +799,9 @@ router.post('/cashback/definir-resgate', autenticar, async (req, res) => {
 
 router.post('/cashback/creditar', autenticar, async (req, res) => {
   try {
+    // Desativada: os pontos agora são creditados pelo SERVIDOR ao finalizar a comanda
+    // (pontos.js). Telas antigas ainda chamam esta rota; responder 0 evita crédito em dobro.
+    if (true) return res.json({ pontos_creditados: 0, via: 'finalizar' })
     const { cliente_id, valor_servicos } = req.body
     const pontos = Math.floor(parseFloat(valor_servicos)) // 1 ponto por R$1
 
@@ -1151,6 +1158,7 @@ router.post('/agendamentos/:id/finalizar', autenticar, async (req, res) => {
         await supabaseAdmin.from('agendamentos').update({ valor: tot }).eq('id', ag.id)
         // baixa só a diferença (não baixa 2x ao re-finalizar; devolve o que saiu da comanda)
         await sincronizarBaixaComanda(comanda_id, { unidade_id: ag.unidade_id, responsavel_id: ag.colaborador_id })
+        await creditarPontosComanda(comanda_id)
       } else if (lista.length) {
         const { data: cm } = await supabaseAdmin.from('comandas').insert({
           agendamento_id: ag.id, cliente_id: ag.cliente_id || null,
@@ -1178,6 +1186,7 @@ router.post('/agendamentos/:id/finalizar', autenticar, async (req, res) => {
           }
           // baixa pelos itens efetivamente gravados (fonte única)
           await sincronizarBaixaComanda(cm.id, { unidade_id: ag.unidade_id, responsavel_id: ag.colaborador_id })
+          await creditarPontosComanda(cm.id)
         }
       }
     } catch (eItens) { console.error('[finalizar itens]', eItens.message) }
