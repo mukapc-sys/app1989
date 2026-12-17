@@ -4,9 +4,12 @@
 //
 // SERVIÇOS — a faixa depende do total de SERVIÇO do barbeiro no período (mês),
 //   e a % vale para TUDO (não é marginal):
-//     0 a 7.999      -> 40%
-//     8.000 a 10.999 -> 45%
-//     11.000+        -> 50%
+//   A partir de DEZEMBRO/2026:
+//     0 a 8.999      -> 40%
+//     9.000 a 11.999 -> 45%
+//     12.000+        -> 50%
+//   Até NOVEMBRO/2026 (regra antiga, mantida para relatórios de meses passados):
+//     0 a 7.999 -> 40% · 8.000 a 10.999 -> 45% · 11.000+ -> 50%
 //
 // PRODUTOS — a faixa depende da QUANTIDADE de unidades vendidas no período,
 //   e a % cai sobre o VALOR dos produtos:
@@ -19,7 +22,13 @@
 
 const { supabaseAdmin } = require('../config/supabase')
 
-function pctServico(total) { return total < 8000 ? 40 : (total < 11000 ? 45 : 50) }
+// ini = início do período (ISO). Períodos que começam em dez/2026 ou depois usam as faixas novas.
+const INICIO_FAIXAS_NOVAS = '2026-12-01T03:00:00.000Z'   // 01/12/2026 00:00 em Brasília
+function pctServico(total, ini) {
+  const nova = !ini || String(new Date(ini).toISOString()) >= INICIO_FAIXAS_NOVAS
+  const f1 = nova ? 9000 : 8000, f2 = nova ? 12000 : 11000
+  return total < f1 ? 40 : (total < f2 ? 45 : 50)
+}
 function pctProduto(unid)  { return unid  < 10   ? 10 : (unid  < 20    ? 20 : 30) }
 function round(n) { return Math.round((Number(n) || 0) * 100) / 100 }
 
@@ -148,7 +157,7 @@ async function _calcularComissaoFaixaResumo({ ini, fim, unidade_id = null }) {
     acc[cid].produto_total += pt
     acc[cid].produto_unid  += pu
   }
-  return _montarLinhas(acc)
+  return _montarLinhas(acc, ini)
 }
 
 async function _calcularComissaoFaixaDireto({ ini, fim, unidade_id = null }) {
@@ -249,10 +258,10 @@ async function _calcularComissaoFaixaDireto({ ini, fim, unidade_id = null }) {
     acc[cid].produto_unid  += qtd
   }
 
-  return _montarLinhas(acc)
+  return _montarLinhas(acc, ini)
 }
 
-async function _montarLinhas(acc) {
+async function _montarLinhas(acc, ini) {
   // Nomes dos barbeiros
   const ids = Object.keys(acc)
   const nomes = {}, unidadeNome = {}
@@ -263,7 +272,7 @@ async function _montarLinhas(acc) {
 
   const linhas = ids.map(cid => {
     const a = acc[cid]
-    const sPct = pctServico(a.servico_total)
+    const sPct = pctServico(a.servico_total, ini)
     const pPct = pctProduto(a.produto_unid)
     const sCom = a.servico_total * sPct / 100
     const pCom = a.produto_total * pPct / 100
