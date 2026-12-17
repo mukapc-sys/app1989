@@ -620,7 +620,7 @@ async function ativarOuRenovarPlano({ cliente_id, plano_id, vendedor_id, forma_p
   // e o vencimento correndo pra frente). Só garante que fica ativa.
   let jaRenovouNoCiclo = false
   if (assinatura_id) {
-    const limite20 = new Date(Date.now() - 20 * 24 * 3600 * 1000).toISOString()
+    const limite20 = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString()   // só trava clique repetido (3 dias); cada mensalidade paga avança 1 ciclo
     const { data: loteRecente } = await supabaseAdmin.from('fichas_plano')
       .select('id').eq('assinatura_id', assinatura_id).gte('gerada_em', limite20).limit(1)
     jaRenovouNoCiclo = !!(loteRecente && loteRecente.length)
@@ -747,16 +747,25 @@ async function aplicarPlanoPendente(comanda_id, forma) {
   let plano_renovado = false
     try {
       const { data: cmd } = await supabaseAdmin.from('comandas')
-        .select('cliente_id, plano_pendente').eq('id', comanda_id).single()
-      const pp = cmd && cmd.plano_pendente
+        .select('cliente_id, colaborador_id, plano_pendente, plano_aplicado, observacao').eq('id', comanda_id).single()
+      let pp = cmd && cmd.plano_pendente
       const { data: itPlano } = await supabaseAdmin.from('itens_comanda')
-        .select('valor_unit').eq('comanda_id', comanda_id).eq('tipo', 'plano')
+        .select('valor_unit, colaborador_id').eq('comanda_id', comanda_id).eq('tipo', 'plano')
       const temItemPlano = (itPlano || []).some(i => (parseFloat(i.valor_unit) || 0) > 0)
+      // Mensalidade cobrada (item de plano >= R$80) mas a tela não marcou o plano na comanda:
+      // renova a assinatura que o cliente já tem (antes a mensalidade era cobrada e o plano ficava vencido).
+      if (!pp && cmd && cmd.cliente_id && !cmd.plano_aplicado && cmd.observacao !== 'Mensalidade de plano' && (itPlano || []).some(i => (parseFloat(i.valor_unit) || 0) >= 80)) {
+        const { data: ass } = await supabaseAdmin.from('assinaturas').select('id, plano_id, vendedor_id')
+          .eq('cliente_id', cmd.cliente_id).order('data_renovacao', { ascending: false }).limit(1)
+        if (ass && ass[0] && ass[0].plano_id) pp = { plano_id: ass[0].plano_id, assinatura_id: ass[0].id, vendedor_id: ass[0].vendedor_id, renovar: true, inferido: true }
+      }
+      // barbeiro da mensalidade: o marcado, senão o do item de plano, senão o da comanda
+      const vendedorPlano = (pp && pp.vendedor_id) || ((itPlano || []).find(i => i.colaborador_id) || {}).colaborador_id || (cmd && cmd.colaborador_id) || null
       if (temItemPlano && pp && pp.plano_id && cmd.cliente_id) {
         const r = await ativarOuRenovarPlano({
           cliente_id: cmd.cliente_id,
           plano_id: pp.plano_id,
-          vendedor_id: pp.vendedor_id,
+          vendedor_id: vendedorPlano,
           forma_pgto: forma,
           assinatura_id: pp.assinatura_id || null
         })

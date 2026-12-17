@@ -1223,7 +1223,7 @@ router.post('/assinaturas/cobrar', autenticar, exigirPerfil('proprietario', 'ger
     // e NÃO gera novo lote (evita vencimento correndo e "4 fichas toda visita").
     let jaRenovouNoCiclo = false
     if (assinatura_id) {
-      const limite20 = new Date(Date.now() - 20 * 24 * 3600 * 1000).toISOString()
+      const limite20 = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString()   // só trava clique repetido (3 dias); cada mensalidade paga avança 1 ciclo
       const { data: loteRecente } = await supabaseAdmin.from('fichas_plano')
         .select('id').eq('assinatura_id', assinatura_id).gte('gerada_em', limite20).limit(1)
       jaRenovouNoCiclo = !!(loteRecente && loteRecente.length)
