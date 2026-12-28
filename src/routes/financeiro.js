@@ -25,11 +25,22 @@ const TELA_COMP = exigirTela('comparativo')
 // buildQuery() precisa montar a query DO ZERO a cada página.
 // ============================================================================
 async function fetchAll(buildQuery, max = 200000) {
+  // ORDEM FIXA (por id) em todas as páginas. Sem ordem, o banco devolve as linhas
+  // em ordem variável entre uma página e outra: umas linhas vinham repetidas e
+  // outras sumiam. Com várias unidades (mais de 1000 linhas) os relatórios davam
+  // números diferentes conforme o filtro (ex.: comparativo por barbeiro).
   const pageSize = 1000
   let from = 0
   let all = []
+  let ordenar = true
   while (true) {
-    const { data, error } = await buildQuery().range(from, from + pageSize - 1)
+    let q = buildQuery()
+    if (ordenar && typeof q.order === 'function') q = q.order('id', { ascending: true })
+    let { data, error } = await q.range(from, from + pageSize - 1)
+    if (error && ordenar && from === 0) {   // tabela sem coluna id: segue sem ordenar
+      ordenar = false
+      ;({ data, error } = await buildQuery().range(from, from + pageSize - 1))
+    }
     if (error || !data || data.length === 0) break
     all = all.concat(data)
     if (data.length < pageSize) break
